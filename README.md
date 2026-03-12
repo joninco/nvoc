@@ -46,59 +46,41 @@ Overclocks persist until reboot or driver reload.
 
 The display helper scripts expect two Xorg configs:
 
-- `/etc/X11/xorg-nvidia.conf` — X server targeting the NVIDIA GPU
+- `/etc/X11/xorg-nvidia.conf` — X server targeting the NVIDIA GPU(s)
 - `/etc/X11/xorg-intel.conf` — X server targeting the Intel iGPU
 
-Example `/etc/X11/xorg-nvidia.conf`:
+Example configs are provided in the `examples/` directory:
 
-```
-Section "Device"
-    Identifier "nvidia"
-    Driver     "nvidia"
-    BusID      "PCI:1:0:0"   # adjust to your GPU — find with: lspci | grep -i nvidia
-EndSection
+| File | Description |
+|-|-|
+| [`examples/xorg-nvidia.conf`](examples/xorg-nvidia.conf) | Single GPU setup with commented multi-GPU instructions |
+| [`examples/xorg-nvidia-8gpu.conf`](examples/xorg-nvidia-8gpu.conf) | 8-GPU rig (all Device/Screen sections pre-configured) |
+| [`examples/xorg-intel.conf`](examples/xorg-intel.conf) | Intel iGPU for desktop restore |
 
-Section "Screen"
-    Identifier "screen-nvidia"
-    Device     "nvidia"
-EndSection
-```
+Copy and edit for your system:
 
-Example `/etc/X11/xorg-intel.conf`:
-
-```
-Section "Device"
-    Identifier "intel"
-    Driver     "modesetting"
-    BusID      "PCI:0:2:0"   # adjust — find with: lspci | grep -i vga
-EndSection
-
-Section "Screen"
-    Identifier "screen-intel"
-    Device     "intel"
-EndSection
+```bash
+sudo cp examples/xorg-nvidia.conf /etc/X11/xorg-nvidia.conf
+sudo cp examples/xorg-intel.conf /etc/X11/xorg-intel.conf
 ```
 
-Find your PCI bus IDs:
+You **must** update the `BusID` lines to match your hardware. Find your PCI bus IDs:
 
 ```bash
 lspci | grep -iE 'vga|3d'
 # e.g. "01:00.0 VGA ..." → BusID "PCI:1:0:0"
+# Hex to decimal: 11:00.0 → PCI:17:0:0, 61:00.0 → PCI:97:0:0
 ```
 
 ### 2. Coolbits (Enable Overclocking)
 
-NVIDIA locks overclocking behind a Coolbits option. Add this to your NVIDIA xorg config or a separate file in `/etc/X11/xorg.conf.d/`:
+The example NVIDIA configs already include `Coolbits "31"` on each Device, which enables clock offsets, memory offsets, voltage control, and thermal controls. If you write your own config, make sure each Device section includes:
 
 ```
-Section "Screen"
-    Identifier "screen-nvidia"
-    Device     "nvidia"
-    Option     "Coolbits" "28"
-EndSection
+Option "Coolbits" "31"
 ```
 
-Coolbits `28` enables core/memory/voltage offset controls. Apply and restart X for it to take effect.
+Coolbits is a bitmask: `31` (1+2+4+8+16) enables everything — thermal monitoring, legacy clocks, core offset, memory offset, and voltage offset. `nvoc` only needs core and memory offsets, so `28` (4+8+16) is the minimum. `31` is the safer default since the extra bits don't hurt.
 
 ### 3. Passwordless sudo
 
@@ -140,10 +122,13 @@ sudo nvidia-settings -c :0 -q gpus
 ## Files
 
 | File | Purpose |
-|-|-|-|
+|-|-|
 | `nvoc` | Main script — argument parsing, overclock logic |
 | `start-nvidia-display.sh` | Stops current X server, starts one on the NVIDIA GPU |
 | `start-intel-display.sh` | Stops current X server, starts one on the Intel iGPU |
+| `examples/xorg-nvidia.conf` | Example Xorg config for 1 NVIDIA GPU |
+| `examples/xorg-nvidia-8gpu.conf` | Example Xorg config for 8 NVIDIA GPUs |
+| `examples/xorg-intel.conf` | Example Xorg config for Intel iGPU |
 
 ## Troubleshooting
 
