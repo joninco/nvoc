@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# nvoc - simplest/most reliable NVIDIA OC script (serialized, with timeouts)
+# Uses nvidia-settings -c :0 so it works even when DISPLAY/XAUTHORITY are unset.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+CORE="${1:-0}"
+MEM="${2:-0}"
+GPU="${3:-all}"
+
+NVSET_TIMEOUT_SEC="${NVSET_TIMEOUT_SEC:-15}"
+
+INTEL_WAS_RUNNING=false
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+log()    { echo -e "${GREEN}[nvoc]${NC} $1"; }
+error()  { echo -e "${RED}[nvoc ERROR]${NC} $1" >&2; }
+warning(){ echo -e "${YELLOW}[nvoc WARNING]${NC} $1"; }
+
+cleanup() {
+  local exit_code=$?
+  if $INTEL_WAS_RUNNING; then
+    restore_intel_display
+  elif [ $exit_code -eq 0 ]; then
+    log "✓ NVIDIA display remains active on :0"
+  fi
+}
+trap cleanup EXIT
+
+# --- sanity checks ---
+if ! [[ "$CORE" =~ ^-?[0-9]+$ ]]; then error "core_offset must be an integer."; exit 1; fi
+if ! [[ "$MEM"  =~ ^-?[0-9]+$ ]]; then error "mem_offset must be an integer.";  exit 1; fi
+if (( CORE > 350 || CORE < -350 )); then error "core_offset ($CORE) must be between -350 and 350 MHz."; exit 1; fi
+if (( MEM > 6000 || MEM < -2000 )); then error "mem_offset ($MEM) must be between -2000 and 6000 MHz."; exit 1; fi
+
+# --- nvidia-settings wrappers (always target control display) ---
+nvq() { timeout "${NVSET_TIMEOUT_SEC}" sudo nvidia-settings -c :0 "$@"; }
+nva() { timeout "${NVSET_TIMEOUT_SEC}" sudo nvidia-settings -c :0 "$@"; }
+
+detect_nvidia_gpus() {
+  command -v nvidia-smi >/dev/null 2>&1 || { error "nvidia-smi not found."; exit 4; }
+  local c
+  c="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]')"
+  if ! [[ "$c" =~ ^[0-9]+$ ]] || (( c == 0 )); then
+    error "No NVIDIA GPUs detected"
+    exit 5
+  fi
+  echo "$c"
+}
+
+detect_performance_levels() {
+  local gpu="$1"
+  local levels
+  if ! levels="$(nvq -q "[gpu:${gpu}]/GPUPerfModes" 2>/dev/null | grep -o "perf=" | wc -l | tr -d '[:space:]')" ; then
+    echo 5
+    return
+  fi
+  if ! [[ "$levels" =~ ^[0-9]+$ ]] || (( levels == 0 )); then
+    levels=5
+  fi
+  echo "$levels"
+}
+
+check_intel_display() {
+  if [ -S /tmp/.X11-unix/X0 ]; then
+    # If X0 exists but NV control doesn't answer quickly, it's likely Intel/other.
+    if ! timeout 5 sudo nvidia-settings -q GPUGraphicsClockOffset -c :0 >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+start_nvidia_display() {
+  log "Starting NVIDIA display for overclocking..."
+  local output
+  if ! output="$("${SCRIPT_DIR}/start-nvidia-display.sh" 2>&1)"; then
+    error "Failed to start NVIDIA display:"
+    echo "$output" | sed 's/^/  /' >&2
+    exit 2
+  fi
+}
+
+restore_intel_display() {
+  log "Restoring Intel display..."
+  local output
+  if ! output="$("${SCRIPT_DIR}/start-intel-display.sh" 2>&1)"; then
+    warning "Failed to restore Intel display:"
+    echo "$output" | sed 's/^/  /' >&2
+    warning "You may need to run '${SCRIPT_DIR}/start-intel-display.sh' manually."
+  else
+    log "✓ Intel display restored - browser/desktop ready on :0"
+  fi
+}
+
+apply_overclock_to_gpu() {
+  local gpu_id="$1"
+  local num_levels level
+  num_levels="$(detect_performance_levels "$gpu_id")"
+
+  for level in $(seq 0 $((num_levels - 1))); do
+    if ! nva \
+      -a "[gpu:${gpu_id}]/GPUGraphicsClockOffset[${level}]=${CORE}" \
+      -a "[gpu:${gpu_id}]/GPUMemoryTransferRateOffset[${level}]=${MEM}" \
+      >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# --- main ---
+if check_intel_display; then
+  log "Non-NVIDIA display likely on :0 - will restore after overclocking"
+  INTEL_WAS_RUNNING=true
+fi
+
+start_nvidia_display
+
+# Sanity: ensure NV control responds on :0 (this matches your observed “ns -c :0: ok”)
+if ! nvq -q gpus >/dev/null 2>&1; then
+  error "nvidia-settings cannot talk to control display :0"
+  exit 6
+fi
+
+NUM_GPUS="$(detect_nvidia_gpus)"
+log "Detected ${NUM_GPUS} NVIDIA GPU(s)"
+
+if [[ "$GPU" != "all" ]]; then
+  if ! [[ "$GPU" =~ ^[0-9]+$ ]]; then
+    error "gpu_id must be a non-negative integer or 'all'"
+    exit 1
+  fi
+  if (( GPU >= NUM_GPUS )); then
+    error "gpu_id ${GPU} is invalid. System has ${NUM_GPUS} GPU(s) (valid IDs: 0-$((NUM_GPUS - 1)))"
+    exit 1
+  fi
+fi
+
+failed=()
+
+if [[ "$GPU" == "all" ]]; then
+  log "Applying overclock (serialized) to ${NUM_GPUS} GPU(s): Core ${CORE}MHz, Memory ${MEM}MHz"
+  for gpu_id in $(seq 0 $((NUM_GPUS - 1))); do
+    log "Setting GPU ${gpu_id}..."
+    if apply_overclock_to_gpu "$gpu_id"; then
+      log "✓ GPU ${gpu_id}: Core ${CORE}MHz, Memory ${MEM}MHz"
+    else
+      warning "✗ GPU ${gpu_id}: failed (timeout or error)"
+      failed+=("$gpu_id")
+    fi
+  done
+
+  if (( ${#failed[@]} > 0 )); then
+    error "Failed to apply overclock to GPU(s): ${failed[*]}"
+    error "Try increasing NVSET_TIMEOUT_SEC (currently ${NVSET_TIMEOUT_SEC})"
+    exit 3
+  fi
+
+  log "✓ Overclock applied to all ${NUM_GPUS} GPU(s) (persists until reboot/driver reload)"
+else
+  log "Setting GPU ${GPU}..."
+  if ! apply_overclock_to_gpu "$GPU"; then
+    error "Failed to apply overclock to GPU ${GPU}"
+    exit 3
+  fi
+  log "✓ Overclock applied to GPU ${GPU}: Core ${CORE}MHz, Memory ${MEM}MHz (persists until reboot/driver reload)"
+fi
